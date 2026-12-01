@@ -1,167 +1,353 @@
-name: Build Android APK
+
+name: PROJECT ARMATA - Android APK Build
 
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - 'ProjectArmata*.zip'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
 
 permissions:
-  contents: write
-
-concurrency:
-  group: project-armata-${{ github.ref }}
-  cancel-in-progress: true
+  contents: read
 
 jobs:
   build:
-    name: Build Project Armata APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    name: Build PROJECT ARMATA APK
+    runs-on: ubuntu-22.04
 
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: false
-          swap-storage: true
-
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          lfs: true
 
-      - name: Check Unity license secret
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip wget zip python3
+
+      - name: Extract ZIP project
         shell: bash
         run: |
-          if [[ -z "$UNITY_LICENSE" ]]; then
-            echo "::error::UNITY_LICENSE secret is missing."
-            echo "Add the contents of your Unity .ulf license file in:"
-            echo "Repository Settings > Secrets and variables > Actions."
+          set -e
+
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: ZIP not found!"
             exit 1
           fi
-          echo "Unity license secret is present."
 
-      - name: Find and unpack Unity project
-        id: unpack
-        shell: bash
+          mkdir -p extracted
+          unzip -o "$ZIP_FILE" -d extracted
+
+          PROJECT_FILE=$(find extracted -name "project.godot" -type f | head -n 1)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: project.godot not found!"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project: $PROJECT_DIR"
+
+      - name: Install Godot 4.4.1
         run: |
-          set -Eeuo pipefail
+          set -e
 
-          ZIP="$(find . -maxdepth 1 -type f -name 'ProjectArmata*.zip' -print -quit)"
+          VERSION="4.4.1"
 
-          if [[ -n "$ZIP" ]]; then
-            echo "Unpacking: $ZIP"
-            rm -rf _unpacked
-            mkdir -p _unpacked
-            unzip -q "$ZIP" -d _unpacked
-            ASSETS="$(find _unpacked -mindepth 1 -maxdepth 6 -type d -name Assets -print -quit)"
-            if [[ -z "$ASSETS" ]]; then
-              echo "::error::No Assets directory found in ZIP."
-              exit 1
-            fi
-            ROOT="$(dirname "$ASSETS")"
-          elif [[ -d Assets && -d ProjectSettings ]]; then
-            ROOT="."
-          else
-            echo "::error::ProjectArmata*.zip not found in repository root."
-            exit 1
-          fi
+          wget -q \
+            "https://github.com/godotengine/godot/releases/download/${VERSION}-stable/Godot_v${VERSION}-stable_linux.x86_64.zip" \
+            -O godot.zip
 
-          if [[ ! -f "$ROOT/ProjectSettings/ProjectVersion.txt" ]]; then
-            echo "::error::ProjectSettings/ProjectVersion.txt not found."
-            exit 1
-          fi
+          unzip -o godot.zip -d godot-bin
 
-          if [[ ! -f "$ROOT/Assets/Editor/ArmataBuild.cs" ]]; then
-            echo "::error::Assets/Editor/ArmataBuild.cs not found."
-            exit 1
-          fi
+          GODOT=$(find godot-bin -type f \
+            -name "Godot_v*linux.x86_64" | head -n 1)
 
-          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
-          echo "Unity project root: $ROOT"
-          cat "$ROOT/ProjectSettings/ProjectVersion.txt"
+          test -n "$GODOT"
 
-      - name: Cache Unity Library
-        uses: actions/cache@v4
-        with:
-          path: ${{ steps.unpack.outputs.path }}/Library
-          key: UnityLibrary-Android-${{ hashFiles('ProjectArmata*.zip') }}
-          restore-keys: |
-            UnityLibrary-Android-
+          chmod +x "$GODOT"
+          sudo mv "$GODOT" /usr/local/bin/godot
 
-      - name: Build Android APK
-        uses: game-ci/unity-builder@v4
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          projectPath: ${{ steps.unpack.outputs.path }}
-          unityVersion: 2022.3.45f1
-          targetPlatform: Android
-          androidExportType: androidPackage
-          buildMethod: ArmataBuild.Build
-          buildName: ProjectArmata
-          buildsPath: build
-          versioning: None
-          androidVersionCode: ${{ github.run_number }}
-          allowDirtyBuild: true
+          godot --version
 
-      - name: Locate and verify APK
-        id: apk
-        env:
-          PROJECT_ROOT: ${{ steps.unpack.outputs.path }}
-        shell: bash
+      - name: Locate Android SDK
         run: |
-          set -Eeuo pipefail
-          APK="$(find "$PROJECT_ROOT/build" -type f -name '*.apk' -print -quit)"
-          if [[ -z "$APK" || ! -s "$APK" ]]; then
-            echo "::error::Unity build finished but no APK was found."
-            find "$PROJECT_ROOT/build" -maxdepth 5 -type f -print || true
+          set -e
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          test -d "$SDK"
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null \
+            | sort -V | tail -n 1)
+
+          test -n "$SDKMANAGER"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+          echo "SDK: $SDK"
+          echo "Manager: $SDKMANAGER"
+
+      - name: Accept Android licenses
+        run: |
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses || true
+
+      - name: Install Android SDK packages
+        run: |
+          set -e
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmdline-tools;latest" \
+            "cmake;3.10.2.4988404" \
+            "ndk;23.2.8568313"
+
+      - name: Verify Android SDK
+        run: |
+          set -e
+
+          test -f "$ANDROID_HOME/platform-tools/adb"
+          test -d "$ANDROID_HOME/platforms/android-34"
+          test -d "$ANDROID_HOME/build-tools/34.0.0"
+          test -d "$ANDROID_HOME/ndk/23.2.8568313"
+          test -d "$ANDROID_HOME/cmake/3.10.2.4988404"
+
+          echo "Android SDK verified!"
+
+      - name: Create Debug Keystore
+        run: |
+          set -e
+
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          echo "KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+
+      - name: Install Godot Export Templates
+        run: |
+          set -e
+
+          VERSION="4.4.1"
+
+          wget -q \
+            "https://github.com/godotengine/godot/releases/download/${VERSION}-stable/Godot_v${VERSION}-stable_export_templates.tpz" \
+            -O templates.tpz
+
+          DEST="$HOME/.local/share/godot/export_templates/${VERSION}.stable"
+
+          mkdir -p "$DEST"
+
+          unzip -o templates.tpz -d templates-temp
+
+          TEMPLATE_DIR=$(find templates-temp \
+            -type d -name templates | head -n 1)
+
+          if [ -z "$TEMPLATE_DIR" ]; then
+            echo "ERROR: Template directory missing!"
             exit 1
           fi
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp "$APK" "$GITHUB_WORKSPACE/dist/ProjectArmata.apk"
-          echo "APK copied to dist/ProjectArmata.apk"
-          ls -lh "$GITHUB_WORKSPACE/dist/ProjectArmata.apk"
 
-      - name: Upload APK artifact
+          cp -r "$TEMPLATE_DIR"/* "$DEST/"
+
+          echo "Installed templates:"
+          ls -lah "$DEST"
+
+          test -f "$DEST/android_debug.apk"
+          test -f "$DEST/android_release.apk"
+
+      - name: Fix Godot Project Settings
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          config = project / "project.godot"
+
+          if not config.exists():
+              raise SystemExit("project.godot missing")
+
+          lines = config.read_text(encoding="utf-8").splitlines()
+
+          section = "[rendering]"
+          key = "textures/vram_compression/import_etc2_astc"
+
+          start = next(
+              (i for i, line in enumerate(lines) if line.strip() == section),
+              None
+          )
+
+          if start is None:
+              lines.extend(["", section, f"{key}=true"])
+          else:
+              end = next(
+                  (
+                      i for i in range(start + 1, len(lines))
+                      if lines[i].strip().startswith("[")
+                  ),
+                  len(lines)
+              )
+
+              found = False
+
+              for i in range(start + 1, end):
+                  if lines[i].strip().startswith(key + "="):
+                      lines[i] = f"{key}=true"
+                      found = True
+                      break
+
+              if not found:
+                  lines.insert(start + 1, f"{key}=true")
+
+          config.write_text(
+              "\n".join(lines) + "\n",
+              encoding="utf-8"
+          )
+
+          print("ETC2/ASTC texture compression enabled.")
+          print("Updated:", config)
+          PY
+
+      - name: Configure Godot Android paths
+        run: |
+          mkdir -p "$HOME/.config/godot"
+
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          EOF
+
+      - name: Configure Android Export Preset
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          preset = project / "export_presets.cfg"
+
+          if not preset.exists():
+              raise SystemExit("export_presets.cfg missing")
+
+          text = preset.read_text(encoding="utf-8")
+
+          if 'name="Android"' not in text:
+              raise SystemExit("Android preset missing")
+
+          section = "[preset.0.options]"
+          if section not in text:
+              raise SystemExit("Android options section missing")
+
+          values = {
+              "keystore/debug": os.environ["KEYSTORE"],
+              "keystore/debug_user": "androiddebugkey",
+              "keystore/debug_password": "android",
+              "package/signed": "true",
+          }
+
+          lines = text.splitlines()
+          start = lines.index(section)
+
+          end = next(
+              (i for i in range(start + 1, len(lines))
+               if lines[i].startswith("[")),
+              len(lines)
+          )
+
+          for key, value in values.items():
+              replacement = f'{key}="{value}"'
+              found = False
+
+              for i in range(start + 1, end):
+                  if lines[i].startswith(key + "="):
+                      lines[i] = replacement
+                      found = True
+                      break
+
+              if not found:
+                  lines.insert(end, replacement)
+                  end += 1
+
+          preset.write_text(
+              "\n".join(lines) + "\n",
+              encoding="utf-8"
+          )
+
+          print("Android preset updated.")
+          PY
+
+      - name: Verify project configuration
+        run: |
+          echo "Checking ETC2/ASTC:"
+          grep "import_etc2_astc" "$PROJECT_DIR/project.godot"
+
+          echo "Checking Android preset:"
+          grep -E 'keystore/debug|package/signed' \
+            "$PROJECT_DIR/export_presets.cfg"
+
+      - name: Import Godot Project
+        run: |
+          godot --headless \
+            --editor \
+            --path "$PROJECT_DIR" \
+            --quit
+
+      - name: Export Android APK
+        run: |
+          set -e
+
+          mkdir -p build
+
+          godot --headless \
+            --verbose \
+            --path "$PROJECT_DIR" \
+            --export-debug "Android" \
+            "$GITHUB_WORKSPACE/build/PROJECT_ARMATA.apk"
+
+          if [ ! -s build/PROJECT_ARMATA.apk ]; then
+            echo "APK export failed!"
+            exit 1
+          fi
+
+          echo "PROJECT ARMATA APK CREATED!"
+          ls -lh build/PROJECT_ARMATA.apk
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ProjectArmata-apk
-          path: dist/ProjectArmata.apk
+          name: PROJECT-ARMATA-APK
+          path: build/PROJECT_ARMATA.apk
           if-no-files-found: error
           retention-days: 14
-
-  release:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download APK
-        uses: actions/download-artifact@v4
-        with:
-          name: ProjectArmata-apk
-          path: dist
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: PROJECT ARMATA build #${{ github.run_number }}
-          files: dist/ProjectArmata.apk
-          prerelease: true
-          generate_release_notes: true
