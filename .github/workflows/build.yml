@@ -1,0 +1,106 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'ProjectArmata*.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+
+      - name: Unpack Unity project from ZIP
+        id: unpack
+        run: |
+          set -e
+          ZIP=$(ls ProjectArmata*.zip 2>/dev/null | head -n1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Unpacking $ZIP"
+            rm -rf _unpacked && mkdir _unpacked
+            unzip -q "$ZIP" -d _unpacked
+            ASSETS=$(find _unpacked -maxdepth 3 -type d -name Assets | head -n1)
+            [ -n "$ASSETS" ] || { echo "No Assets folder inside $ZIP"; exit 1; }
+            ROOT=$(dirname "$ASSETS")
+          elif [ -d Assets ]; then
+            ROOT=.
+          else
+            echo "No ProjectArmata*.zip in repo root"; exit 1
+          fi
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Unity project: $ROOT"
+
+      - name: Cache Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.unpack.outputs.path }}/Library
+          key: Library-Android-${{ hashFiles('ProjectArmata*.zip') }}
+          restore-keys: |
+            Library-Android-
+
+      - name: Build with GameCI
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ steps.unpack.outputs.path }}
+          unityVersion: 2022.3.45f1
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildMethod: ArmataBuild.Build
+          buildName: ProjectArmata
+          versioning: None
+          androidVersionCode: ${{ github.run_number }}
+          allowDirtyBuild: true
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectArmata-apk
+          path: build/Android/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ProjectArmata-apk
+          path: dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: PROJECT ARMATA build #${{ github.run_number }}
+          files: dist/*.apk
+          prerelease: true
+          generate_release_notes: true
