@@ -2,9 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
     paths:
       - 'ProjectArmata*.zip'
       - '.github/workflows/build.yml'
@@ -14,12 +12,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: android-build-${{ github.ref }}
+  group: project-armata-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build APK
+    name: Build Project Armata APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -40,6 +38,19 @@ jobs:
         with:
           lfs: true
 
+      - name: Check Unity license secret
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        shell: bash
+        run: |
+          if [[ -z "$UNITY_LICENSE" ]]; then
+            echo "::error::UNITY_LICENSE secret is missing."
+            echo "Add the contents of your Unity .ulf license file in:"
+            echo "Repository Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "Unity license secret is present."
+
       - name: Find and unpack Unity project
         id: unpack
         shell: bash
@@ -49,27 +60,30 @@ jobs:
           ZIP="$(find . -maxdepth 1 -type f -name 'ProjectArmata*.zip' -print -quit)"
 
           if [[ -n "$ZIP" ]]; then
-            echo "Found archive: $ZIP"
+            echo "Unpacking: $ZIP"
             rm -rf _unpacked
             mkdir -p _unpacked
             unzip -q "$ZIP" -d _unpacked
-
             ASSETS="$(find _unpacked -mindepth 1 -maxdepth 6 -type d -name Assets -print -quit)"
             if [[ -z "$ASSETS" ]]; then
-              echo "::error::Archive does not contain a Unity Assets directory."
+              echo "::error::No Assets directory found in ZIP."
               exit 1
             fi
-
             ROOT="$(dirname "$ASSETS")"
           elif [[ -d Assets && -d ProjectSettings ]]; then
             ROOT="."
           else
-            echo "::error::Place ProjectArmata.zip in the repository root, or commit the Unity project folders there."
+            echo "::error::ProjectArmata*.zip not found in repository root."
             exit 1
           fi
 
           if [[ ! -f "$ROOT/ProjectSettings/ProjectVersion.txt" ]]; then
-            echo "::error::ProjectVersion.txt not found in Unity project root: $ROOT"
+            echo "::error::ProjectSettings/ProjectVersion.txt not found."
+            exit 1
+          fi
+
+          if [[ ! -f "$ROOT/Assets/Editor/ArmataBuild.cs" ]]; then
+            echo "::error::Assets/Editor/ArmataBuild.cs not found."
             exit 1
           fi
 
@@ -81,11 +95,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.unpack.outputs.path }}/Library
-          key: Library-Android-${{ hashFiles('ProjectArmata*.zip', '**/Packages/manifest.json', '**/ProjectSettings/ProjectVersion.txt') }}
+          key: UnityLibrary-Android-${{ hashFiles('ProjectArmata*.zip') }}
           restore-keys: |
-            Library-Android-
+            UnityLibrary-Android-
 
-      - name: Build APK with GameCI
+      - name: Build Android APK
         uses: game-ci/unity-builder@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
@@ -101,29 +115,31 @@ jobs:
           buildsPath: build
           versioning: None
           androidVersionCode: ${{ github.run_number }}
-          customParameters: -androidVersionCode ${{ github.run_number }}
           allowDirtyBuild: true
 
-      - name: Verify APK
-        shell: bash
+      - name: Locate and verify APK
+        id: apk
         env:
-          PROJECT_PATH: ${{ steps.unpack.outputs.path }}
+          PROJECT_ROOT: ${{ steps.unpack.outputs.path }}
+        shell: bash
         run: |
           set -Eeuo pipefail
-          APK="$PROJECT_PATH/build/Android/ProjectArmata.apk"
-          if [[ ! -s "$APK" ]]; then
-            echo "::error::APK was not created at $APK"
-            echo "APK files found:"
-            find "$PROJECT_PATH/build" -type f -name '*.apk' -print 2>/dev/null || true
+          APK="$(find "$PROJECT_ROOT/build" -type f -name '*.apk' -print -quit)"
+          if [[ -z "$APK" || ! -s "$APK" ]]; then
+            echo "::error::Unity build finished but no APK was found."
+            find "$PROJECT_ROOT/build" -maxdepth 5 -type f -print || true
             exit 1
           fi
-          ls -lh "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/ProjectArmata.apk"
+          echo "APK copied to dist/ProjectArmata.apk"
+          ls -lh "$GITHUB_WORKSPACE/dist/ProjectArmata.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: ProjectArmata-apk
-          path: ${{ steps.unpack.outputs.path }}/build/Android/ProjectArmata.apk
+          path: dist/ProjectArmata.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -135,7 +151,7 @@ jobs:
       contents: write
 
     steps:
-      - name: Download APK artifact
+      - name: Download APK
         uses: actions/download-artifact@v4
         with:
           name: ProjectArmata-apk
